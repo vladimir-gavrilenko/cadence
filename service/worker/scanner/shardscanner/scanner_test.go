@@ -65,9 +65,17 @@ func (s *ScannerSuite) TestScan_Failure_FirstIteratorError() {
 	mockItr := pagination.NewMockIterator(s.controller)
 	mockItr.EXPECT().HasNext().Return(true).Times(1)
 	mockItr.EXPECT().Next().Return(nil, errors.New("iterator error")).Times(1)
+	failedWriter := store.NewMockExecutionWriter(s.controller)
+	failedWriter.EXPECT().Flush().Return(nil)
+	failedWriter.EXPECT().FlushedKeys().Return(nil)
+	corruptedWriter := store.NewMockExecutionWriter(s.controller)
+	corruptedWriter.EXPECT().Flush().Return(nil)
+	corruptedWriter.EXPECT().FlushedKeys().Return(nil)
 	scanner := &ShardScanner{
 		shardID:          0,
 		itr:              mockItr,
+		failedWriter:     failedWriter,
+		corruptedWriter:  corruptedWriter,
 		progressReportFn: func() {},
 	}
 	result := scanner.Scan(context.Background())
@@ -77,6 +85,7 @@ func (s *ScannerSuite) TestScan_Failure_FirstIteratorError() {
 			CorruptionByType: make(map[invariant.Name]int64),
 		},
 		Result: ScanResult{
+			ShardScanKeys: &ScanKeys{},
 			ControlFlowFailure: &ControlFlowFailure{
 				Info:        "persistence iterator returned error",
 				InfoDetails: "iterator error",
@@ -107,9 +116,18 @@ func (s *ScannerSuite) TestScan_Failure_NonFirstError() {
 	domainCache := cache.NewMockDomainCache(s.controller)
 	domainCache.EXPECT().GetDomainName(gomock.Any()).Return("test-domain", nil).Times(4)
 
+	failedWriter := store.NewMockExecutionWriter(s.controller)
+	failedWriter.EXPECT().Flush().Return(nil)
+	failedWriter.EXPECT().FlushedKeys().Return(nil)
+	corruptedWriter := store.NewMockExecutionWriter(s.controller)
+	corruptedWriter.EXPECT().Flush().Return(nil)
+	corruptedWriter.EXPECT().FlushedKeys().Return(nil)
+
 	scanner := &ShardScanner{
 		shardID:          0,
 		itr:              mockItr,
+		failedWriter:     failedWriter,
+		corruptedWriter:  corruptedWriter,
 		invariantManager: mockInvariantManager,
 		progressReportFn: func() {},
 		domainCache:      domainCache,
@@ -123,6 +141,7 @@ func (s *ScannerSuite) TestScan_Failure_NonFirstError() {
 			CorruptionByType: make(map[invariant.Name]int64),
 		},
 		Result: ScanResult{
+			ShardScanKeys: &ScanKeys{},
 			ControlFlowFailure: &ControlFlowFailure{
 				Info:        "persistence iterator returned error",
 				InfoDetails: "iterator got error on: 4",
@@ -541,6 +560,58 @@ func TestScan_DomainLookupError(t *testing.T) {
 
 			require.Equal(t, tc.wantFailure, result.Result.ControlFlowFailure)
 			require.Equal(t, tc.wantEntities, result.Stats.EntitiesCount)
+		})
+	}
+}
+
+func TestScan_IteratorErrorKeepsFlushedKeys(t *testing.T) {
+	corruptKeys := &store.Keys{UUID: "corrupt", MinPage: 0, MaxPage: 1, Extension: store.CorruptedExtension}
+	failedKeys := &store.Keys{UUID: "failed", MinPage: 0, MaxPage: 1, Extension: store.FailedExtension}
+	tests := map[string]struct {
+		failedFlushErr    error
+		corruptedFlushErr error
+		wantDetails       string
+	}{
+		"flush succeeds": {
+			wantDetails: "iterator error",
+		},
+		"corrupted flush error is reported with the iterator error": {
+			corruptedFlushErr: errors.New("blobstore down"),
+			wantDetails:       "iterator error; failed to flush writers: blobstore down",
+		},
+		"both flush errors are reported": {
+			failedFlushErr:    errors.New("failed down"),
+			corruptedFlushErr: errors.New("corrupted down"),
+			wantDetails:       "iterator error; failed to flush writers: failed down; corrupted down",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockItr := pagination.NewMockIterator(ctrl)
+			mockItr.EXPECT().HasNext().Return(true)
+			mockItr.EXPECT().Next().Return(nil, errors.New("iterator error"))
+			failedWriter := store.NewMockExecutionWriter(ctrl)
+			failedWriter.EXPECT().Flush().Return(tc.failedFlushErr)
+			failedWriter.EXPECT().FlushedKeys().Return(failedKeys)
+			corruptedWriter := store.NewMockExecutionWriter(ctrl)
+			corruptedWriter.EXPECT().Flush().Return(tc.corruptedFlushErr)
+			corruptedWriter.EXPECT().FlushedKeys().Return(corruptKeys)
+
+			scanner := &ShardScanner{
+				itr:              mockItr,
+				failedWriter:     failedWriter,
+				corruptedWriter:  corruptedWriter,
+				progressReportFn: func() {},
+			}
+			result := scanner.Scan(context.Background())
+
+			require.Equal(t, &ScanKeys{Corrupt: corruptKeys, Failed: failedKeys}, result.Result.ShardScanKeys)
+			require.Equal(t, &ControlFlowFailure{
+				Info:        "persistence iterator returned error",
+				InfoDetails: tc.wantDetails,
+			}, result.Result.ControlFlowFailure)
 		})
 	}
 }

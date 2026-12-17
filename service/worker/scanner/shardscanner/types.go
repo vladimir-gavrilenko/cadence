@@ -136,7 +136,7 @@ type (
 	}
 
 	// ScanResult indicates the result of running scan on a shard.
-	// Exactly one of ControlFlowFailure or ScanKeys will be non-nil
+	// ShardScanKeys holds the keys flushed before the scan stopped and may be set together with ControlFlowFailure.
 	ScanResult struct {
 		ShardScanKeys      *ScanKeys
 		ControlFlowFailure *ControlFlowFailure

@@ -27,6 +27,7 @@ import (
 	"fmt"
 
 	"github.com/pborman/uuid"
+	"go.uber.org/multierr"
 
 	"github.com/uber/cadence/common"
 	"github.com/uber/cadence/common/blobstore"
@@ -98,10 +99,15 @@ func (s *ShardScanner) Scan(ctx context.Context) ScanReport {
 		s.progressReportFn()
 		execution, err := s.itr.Next()
 		if err != nil {
+			details := err.Error()
+			if flushErr := s.flushWriters(); flushErr != nil {
+				details = fmt.Sprintf("%v; failed to flush writers: %v", err, flushErr)
+			}
 			result.Result.ControlFlowFailure = &ControlFlowFailure{
 				Info:        "persistence iterator returned error",
-				InfoDetails: err.Error(),
+				InfoDetails: details,
 			}
+			result.Result.ShardScanKeys = s.scanKeys()
 			return result
 		}
 		checkResult := s.invariantManager.RunChecks(ctx, execution)
@@ -181,11 +187,19 @@ func (s *ShardScanner) Scan(ctx context.Context) ScanReport {
 		return result
 	}
 
-	result.Result.ShardScanKeys = &ScanKeys{
+	result.Result.ShardScanKeys = s.scanKeys()
+	return result
+}
+
+func (s *ShardScanner) flushWriters() error {
+	return multierr.Combine(s.failedWriter.Flush(), s.corruptedWriter.Flush())
+}
+
+func (s *ShardScanner) scanKeys() *ScanKeys {
+	return &ScanKeys{
 		Corrupt: s.corruptedWriter.FlushedKeys(),
 		Failed:  s.failedWriter.FlushedKeys(),
 	}
-	return result
 }
 
 func (s *ShardScanner) getDomainIDFromEntity(e interface{}) (*string, error) {
